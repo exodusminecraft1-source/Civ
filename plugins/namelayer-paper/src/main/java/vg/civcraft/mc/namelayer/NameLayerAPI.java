@@ -5,7 +5,9 @@ import java.util.Map;
 import java.util.UUID;
 import java.util.logging.Level;
 import javax.sql.DataSource;
+
 import net.civmc.nameapi.NameAPI;
+
 import org.bukkit.Bukkit;
 import org.bukkit.entity.Player;
 import org.bukkit.event.EventHandler;
@@ -25,20 +27,42 @@ public class NameLayerAPI implements Listener {
 
     public static void init(GroupManager man, DataSource source) {
         groupManager = man;
-        nameAPI = new NameAPI(NameLayerPlugin.getInstance().getSLF4JLogger(), source);
 
-        Bukkit.getScheduler().runTaskTimerAsynchronously(NameLayerPlugin.getInstance(), () -> {
-            NameAPI.PlayerMappingInfo info = nameAPI.getAllPlayerInfo(highestKnown);
-            Bukkit.getScheduler().runTask(NameLayerPlugin.getInstance(), () -> {
-                if (info.highest() != highestKnown) {
-                    NameLayerPlugin.log(Level.INFO, "Received " + info.nameMapping().size() + " entries, highest " + highestKnown + " -> " + info.highest());
-                }
-                highestKnown = info.highest();
+        nameAPI = new NameAPI(
+            NameLayerPlugin.getInstance().getSLF4JLogger(),
+            source
+        );
 
-                toName.putAll(info.uuidMapping());
-                toUuid.putAll(info.nameMapping());
-            });
-        }, 0, 600);
+        // Initialize the NameAPI database tables.
+        nameAPI.migrate();
+
+        Bukkit.getScheduler().runTaskTimerAsynchronously(
+            NameLayerPlugin.getInstance(),
+            () -> {
+                NameAPI.PlayerMappingInfo info = nameAPI.getAllPlayerInfo(highestKnown);
+
+                Bukkit.getScheduler().runTask(
+                    NameLayerPlugin.getInstance(),
+                    () -> {
+                        if (info.highest() != highestKnown) {
+                            NameLayerPlugin.log(
+                                Level.INFO,
+                                "Received " + info.nameMapping().size()
+                                    + " entries, highest " + highestKnown
+                                    + " -> " + info.highest()
+                            );
+                        }
+
+                        highestKnown = info.highest();
+
+                        toName.putAll(info.uuidMapping());
+                        toUuid.putAll(info.nameMapping());
+                    }
+                );
+            },
+            0,
+            600
+        );
     }
 
     /**
@@ -59,6 +83,7 @@ public class NameLayerAPI implements Listener {
     @EventHandler
     public void on(PlayerJoinEvent event) {
         Player player = event.getPlayer();
+
         toUuid.put(player.getName().toLowerCase(), player.getUniqueId());
         toName.put(player.getUniqueId(), player.getName());
     }
