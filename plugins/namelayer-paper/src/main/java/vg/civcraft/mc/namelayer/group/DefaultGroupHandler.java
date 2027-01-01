@@ -2,6 +2,7 @@ package vg.civcraft.mc.namelayer.group;
 
 import java.util.Map;
 import java.util.UUID;
+import java.util.concurrent.ConcurrentHashMap;
 import java.util.function.Consumer;
 import java.util.logging.Level;
 import net.civmc.namelayer.sync.NameLayerWriteOperation;
@@ -21,7 +22,7 @@ public class DefaultGroupHandler {
 
     public DefaultGroupHandler() {
         dao = NameLayerPlugin.getNameLayerReadDao();
-        defaultGroups = dao.getAllDefaultGroups();
+        defaultGroups = new ConcurrentHashMap<>(dao.getAllDefaultGroups());
     }
 
     public String getDefaultGroup(Player p) {
@@ -33,7 +34,7 @@ public class DefaultGroupHandler {
     }
 
     public void reloadAll() {
-        defaultGroups = dao.getAllDefaultGroups();
+        defaultGroups = new ConcurrentHashMap<>(dao.getAllDefaultGroups());
     }
 
     /**

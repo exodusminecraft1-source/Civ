@@ -46,7 +46,7 @@ public class GroupManager {
         NameLayerPlugin.fullResyncGroupCache();
     }
 
-    public static boolean reloadGroupsById(final List<Integer> groupIds) {
+    public static synchronized boolean reloadGroupsById(final List<Integer> groupIds) {
         if (groupIds == null) {
             NameLayerPlugin.recordTargetedReloadFailure(0);
             return false;

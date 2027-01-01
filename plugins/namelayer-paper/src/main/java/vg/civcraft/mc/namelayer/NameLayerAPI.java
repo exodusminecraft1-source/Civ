@@ -11,7 +11,9 @@ import net.civmc.nameapi.NameAPI;
 import org.bukkit.Bukkit;
 import org.bukkit.entity.Player;
 import org.bukkit.event.EventHandler;
+import org.bukkit.event.EventPriority;
 import org.bukkit.event.Listener;
+import org.bukkit.event.player.AsyncPlayerPreLoginEvent;
 import org.bukkit.event.player.PlayerJoinEvent;
 import org.jetbrains.annotations.Nullable;
 
@@ -78,6 +80,14 @@ public class NameLayerAPI implements Listener {
 
     public static @Nullable String getCurrentName(UUID uuid) {
         return toName.get(uuid);
+    }
+
+    // Runs off the main thread. Adds first-time players to Name_player; does nothing for known players.
+    @EventHandler(priority = EventPriority.MONITOR)
+    public void onPreLogin(AsyncPlayerPreLoginEvent event) {
+        if (event.getLoginResult() == AsyncPlayerPreLoginEvent.Result.ALLOWED) {
+            nameAPI.addPlayer(event.getName(), event.getUniqueId());
+        }
     }
 
     @EventHandler

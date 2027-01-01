@@ -1,158 +1,112 @@
 package vg.civcraft.mc.namelayer.rabbitmq;
 
-import com.google.gson.Gson;
-import com.google.gson.GsonBuilder;
-import com.google.gson.JsonParseException;
-import com.rabbitmq.client.AMQP;
-import com.rabbitmq.client.Channel;
-import com.rabbitmq.client.Connection;
-import com.rabbitmq.client.ConnectionFactory;
-import com.rabbitmq.client.DeliverCallback;
-import java.io.IOException;
-import java.net.ConnectException;
-import java.nio.charset.StandardCharsets;
-import java.util.HashMap;
+import java.util.ArrayList;
 import java.util.Map;
 import java.util.UUID;
 import java.util.concurrent.CompletableFuture;
-import java.util.concurrent.ConcurrentHashMap;
+import java.util.concurrent.ExecutorService;
+import java.util.concurrent.Executors;
 import java.util.concurrent.TimeUnit;
-import java.util.concurrent.TimeoutException;
 import java.util.logging.Level;
-import java.util.logging.Logger;
-import net.civmc.namelayer.sync.NameLayerRabbitMqTopology;
+import net.civmc.namelayer.sync.NameLayerInvalidationMessage;
 import net.civmc.namelayer.sync.NameLayerWriteRequest;
 import net.civmc.namelayer.sync.NameLayerWriteResponse;
+import net.kyori.adventure.text.Component;
+import net.kyori.adventure.text.event.ClickEvent;
+import net.kyori.adventure.text.event.HoverEvent;
+import net.kyori.adventure.text.format.NamedTextColor;
 import org.bukkit.Bukkit;
-import org.bukkit.plugin.java.JavaPlugin;
+import org.bukkit.entity.Player;
+import vg.civcraft.mc.civmodcore.dao.ManagedDatasource;
+import vg.civcraft.mc.namelayer.GroupManager;
+import vg.civcraft.mc.namelayer.NameLayerAPI;
+import vg.civcraft.mc.namelayer.NameLayerPlugin;
+import vg.civcraft.mc.namelayer.group.AutoAcceptHandler;
+import vg.civcraft.mc.namelayer.group.DefaultGroupHandler;
+import vg.civcraft.mc.namelayer.local.NameLayerWriteCoordinator;
 
+/**
+ * Writes directly to the database from this Paper server. No proxy or RabbitMQ is involved.
+ * All writes run one at a time on a single background thread, and caches are refreshed after each commit.
+ */
 public final class NameLayerWriteClient implements AutoCloseable {
 
-    private static final long RESPONSE_TIMEOUT_SECONDS = 15L;
-    private static final Gson GSON = new GsonBuilder().disableHtmlEscaping().create();
+    private final NameLayerPlugin plugin;
+    private final NameLayerWriteCoordinator coordinator;
+    private final ExecutorService executor = Executors.newSingleThreadExecutor(
+        runnable -> new Thread(runnable, "NameLayer-writer"));
 
-    private final ConnectionFactory connectionFactory;
-    private final Logger logger;
-    private final Map<UUID, CompletableFuture<NameLayerWriteResponse>> pendingResponses = new ConcurrentHashMap<>();
-    private Connection connection;
-    private Channel channel;
-    private final JavaPlugin plugin;
-    private volatile boolean ready = false;
-
-    private String queue;
-
-    public NameLayerWriteClient(
-        final ConnectionFactory connectionFactory,
-        final Logger logger, JavaPlugin plugin
-    ) {
-        this.connectionFactory = connectionFactory;
-        this.logger = logger;
+    public NameLayerWriteClient(final NameLayerPlugin plugin, final ManagedDatasource db) {
         this.plugin = plugin;
-    }
-
-    public boolean start() {
-        return connect();
-    }
-
-    public boolean connect() {
-        try {
-            connection = connectionFactory.newConnection("namelayer-paper-writes");
-            channel = connection.createChannel();
-            Map<String, Object> args = new HashMap<>();
-            args.put("x-message-ttl", 12000);
-            AMQP.Queue.DeclareOk ok = channel.queueDeclare("", false, true, true, args);
-            this.queue = ok.getQueue();
-            final DeliverCallback deliverCallback = (consumerTag, delivery) -> handleResponse(delivery.getBody());
-            channel.basicConsume(queue, true, deliverCallback, consumerTag -> {
-            });
-            ready = true;
-            return true;
-        } catch (ConnectException ex) {
-            logger.log(Level.WARNING, "Retrying RabbitMQ connection");
-            Bukkit.getScheduler().runTaskLaterAsynchronously(plugin, this::connect, 20 * 5);
-            return false;
-        } catch (final IOException | TimeoutException exception) {
-            logger.log(Level.SEVERE, "Failed to connect NameLayer RabbitMQ write client", exception);
-            close();
-            return false;
-        }
+        this.coordinator = new NameLayerWriteCoordinator(db, this::applyInvalidation, this::notifyInvitee,
+            plugin.getSLF4JLogger());
     }
 
     public CompletableFuture<NameLayerWriteResponse> send(final NameLayerWriteRequest request) {
-        final CompletableFuture<NameLayerWriteResponse> responseFuture = new CompletableFuture<>();
-        if (!ready || channel == null || !channel.isOpen()) {
-            responseFuture.completeExceptionally(new IllegalStateException("NameLayer write client is not connected"));
-            return responseFuture;
-        }
-        pendingResponses.put(request.requestId(), responseFuture);
-        responseFuture.orTimeout(RESPONSE_TIMEOUT_SECONDS, TimeUnit.SECONDS)
-            .whenComplete((response, error) -> pendingResponses.remove(request.requestId()));
-        try {
-            final AMQP.BasicProperties properties = new AMQP.BasicProperties.Builder()
-                .contentType(NameLayerRabbitMqTopology.CONTENT_TYPE_JSON)
-                .correlationId(request.requestId().toString())
-                .replyTo(queue)
-                .deliveryMode(2)
-                .build();
-            synchronized (this) {
-                channel.basicPublish(
-                    "",
-                    NameLayerRabbitMqTopology.WRITE_REQUEST_QUEUE,
-                    properties,
-                    GSON.toJson(request).getBytes(StandardCharsets.UTF_8)
-                );
-            }
-        } catch (final IOException exception) {
-            pendingResponses.remove(request.requestId());
-            responseFuture.completeExceptionally(exception);
-        }
-        return responseFuture;
+        return CompletableFuture.supplyAsync(() -> coordinator.handle(request), executor);
     }
 
-    private void handleResponse(final byte[] body) {
-        final NameLayerWriteResponse response;
+    private void applyInvalidation(final NameLayerInvalidationMessage invalidation) {
         try {
-            response = GSON.fromJson(new String(body, StandardCharsets.UTF_8), NameLayerWriteResponse.class);
-        } catch (final JsonParseException exception) {
-            logger.log(Level.WARNING, "Dropping malformed NameLayer write response", exception);
+            if (invalidation.requiresFullResync()) {
+                GroupManager.fullResyncCache();
+                return;
+            }
+            if (!invalidation.affectedGroupIds().isEmpty()
+                && !GroupManager.reloadGroupsById(new ArrayList<>(invalidation.affectedGroupIds()))) {
+                GroupManager.fullResyncCache();
+            }
+            final DefaultGroupHandler defaults = NameLayerPlugin.getDefaultGroupHandler();
+            if (defaults != null) {
+                for (final Map.Entry<UUID, String> entry : invalidation.defaultGroupAssignments().entrySet()) {
+                    defaults.applyAssignment(entry.getKey(), entry.getValue());
+                }
+                invalidation.defaultGroupClears().forEach(defaults::applyClear);
+            }
+            final AutoAcceptHandler autoAccept = NameLayerPlugin.getAutoAcceptHandler();
+            if (autoAccept != null) {
+                invalidation.autoAcceptAssignments().forEach(autoAccept::applyAssignment);
+            }
+        } catch (final RuntimeException exception) {
+            // the database write is already committed, so do not report it as failed
+            plugin.getLogger().log(Level.SEVERE, "NameLayer cache refresh failed; restart to reload groups", exception);
+        }
+    }
+
+    private void notifyInvitee(final NameLayerWriteCoordinator.Invitation invitation) {
+        if (!plugin.isEnabled()) {
             return;
         }
-        final UUID requestId = response.requestId();
-        final CompletableFuture<NameLayerWriteResponse> responseFuture = pendingResponses.remove(requestId);
-        if (responseFuture == null) {
-            logger.log(Level.FINE, "Dropping unmatched NameLayer write response " + requestId);
-            return;
-        }
-        responseFuture.complete(response);
+        Bukkit.getScheduler().runTask(plugin, () -> {
+            final Player player = Bukkit.getPlayer(invitation.invitee());
+            if (player == null) {
+                return;
+            }
+            final String group = invitation.groupName();
+            if (invitation.autoAccepted()) {
+                player.sendMessage(Component.text("You have auto-accepted an invite to the group: " + group,
+                    NamedTextColor.GREEN));
+                return;
+            }
+            final String by = invitation.showInviter()
+                ? " by " + NameLayerAPI.getCurrentName(invitation.inviter())
+                : "";
+            player.sendMessage(Component.text("You have been invited to the group " + group + by + ".\n"
+                    + "Click this message to accept. To always accept invites, run /autoaccept", NamedTextColor.GREEN)
+                .clickEvent(ClickEvent.runCommand("/nlag " + group))
+                .hoverEvent(HoverEvent.showText(Component.text("Click to accept"))));
+        });
     }
 
     @Override
     public void close() {
-        pendingResponses.values().forEach(response -> response.completeExceptionally(new IllegalStateException("NameLayer write client closed")));
-        pendingResponses.clear();
-        closeChannel();
-        closeConnection();
-    }
-
-    private void closeChannel() {
-        if (channel == null) {
-            return;
-        }
+        executor.shutdown();
         try {
-            channel.close();
-        } catch (final IOException | TimeoutException exception) {
-            logger.log(Level.WARNING, "Failed to close NameLayer write channel", exception);
-        }
-    }
-
-    private void closeConnection() {
-        if (connection == null) {
-            return;
-        }
-        try {
-            connection.close();
-        } catch (final IOException exception) {
-            logger.log(Level.WARNING, "Failed to close NameLayer write connection", exception);
+            if (!executor.awaitTermination(15, TimeUnit.SECONDS)) {
+                plugin.getLogger().warning("NameLayer writes were still running at shutdown");
+            }
+        } catch (final InterruptedException exception) {
+            Thread.currentThread().interrupt();
         }
     }
 }

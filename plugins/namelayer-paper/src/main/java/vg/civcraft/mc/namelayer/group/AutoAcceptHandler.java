@@ -3,6 +3,7 @@ package vg.civcraft.mc.namelayer.group;
 import java.util.Map;
 import java.util.Set;
 import java.util.UUID;
+import java.util.concurrent.ConcurrentHashMap;
 import java.util.function.Consumer;
 import java.util.logging.Level;
 import net.civmc.namelayer.sync.NameLayerWriteOperation;
@@ -17,16 +18,15 @@ public class AutoAcceptHandler {
     private Set<UUID> autoAccepts;
 
     public AutoAcceptHandler(Set<UUID> autoAccepts) {
-        this.autoAccepts = autoAccepts;
+        reloadAll(autoAccepts);
     }
 
     private void cacheAutoAccept(UUID player, boolean accept) {
-        if (accept && !autoAccepts.contains(player)) {
+        if (accept) {
             autoAccepts.add(player);
         } else {
             autoAccepts.remove(player);
         }
-
     }
 
     public void setAutoAcceptAsync(final UUID player, final boolean accept, final Consumer<AutoAcceptWriteResult> callback) {
@@ -52,7 +52,9 @@ public class AutoAcceptHandler {
     }
 
     public void reloadAll(final Set<UUID> autoAccepts) {
-        this.autoAccepts = autoAccepts;
+        final Set<UUID> copy = ConcurrentHashMap.newKeySet();
+        copy.addAll(autoAccepts);
+        this.autoAccepts = copy;
     }
 
     /**
